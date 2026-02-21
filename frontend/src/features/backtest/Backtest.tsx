@@ -333,12 +333,12 @@ export function Backtest() {
               <CardContent>
                 <div className={cn(
                   'text-2xl font-bold',
-                  (result.avg_r_multiple ?? 0) > 0 ? 'text-green-500' : 'text-red-500'
+                  (result.average_r_multiple ?? 0) > 0 ? 'text-green-500' : 'text-red-500'
                 )}>
-                  {(result.avg_r_multiple ?? 0).toFixed(2)}R
+                  {(result.average_r_multiple ?? 0).toFixed(2)}R
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Expectancy: {(result.expectancy ?? 0).toFixed(2)}R/trade
+                  Expectancy: {(result.expectancy_per_trade ?? 0).toFixed(2)}R/trade
                 </p>
               </CardContent>
             </Card>

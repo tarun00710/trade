@@ -158,9 +158,9 @@ export interface BacktestResult {
   expired: number;
   cancelled: number;
   win_rate: number;
-  avg_r_multiple: number;
+  average_r_multiple: number;  // Backend field name
   profit_factor: number;
-  expectancy: number;
+  expectancy_per_trade: number;  // Backend field name
   avg_candles_to_entry: number;
   avg_candles_to_exit: number;
   by_symbol?: Record<string, StatsBreakdown>;

@@ -125,11 +125,13 @@ func (t *TelegramNotifier) SendTestMessage(ctx context.Context) error {
 	return nil
 }
 
-// formatPatternMessage formats a pattern detection alert message with institutional markers
+// formatPatternMessage formats a pattern detection alert message as Trade Card
 func (t *TelegramNotifier) formatPatternMessage(pattern patterns.DetectedPattern) string {
-	tradeType := "LONG"
+	tradeType := "BULLISH"
+	tradeEmoji := "🟢"
 	if pattern.PatternType.IsBearish() {
-		tradeType = "SHORT"
+		tradeType = "BEARISH"
+		tradeEmoji = "🔴"
 	}
 
 	// Clean symbol name (remove exchange suffix for display)
@@ -137,123 +139,101 @@ func (t *TelegramNotifier) formatPatternMessage(pattern patterns.DetectedPattern
 
 	var sb strings.Builder
 
-	// Header with quality score and priority
-	breakEmoji := pattern.BreakType.GetEmoji()
-	priorityLabel := ""
-	if pattern.AlertPriority == 1 {
-		priorityLabel = "P1 HOLY GRAIL"
-	} else if pattern.AlertPriority == 2 {
-		priorityLabel = "P2 TREND"
-	}
-
-	// Calculate quality score for display (simplified estimation)
+	// Calculate quality score for display
 	qualityScore := t.estimateQualityScore(pattern)
-	qualityLabel := "Medium"
-	if qualityScore >= 75 {
-		qualityLabel = "High"
-	} else if qualityScore < 50 {
-		qualityLabel = "Low"
+	qualityLabel := "Standard"
+	if qualityScore >= 85 {
+		qualityLabel = "A+ Setup"
+	} else if qualityScore >= 70 {
+		qualityLabel = "High Quality"
 	}
 
-	sb.WriteString(fmt.Sprintf("🎯 V3 A+ Signal: %s %s\n\n", displaySymbol, breakEmoji))
-	sb.WriteString(fmt.Sprintf("Quality: %.0f%% (%s)\n", qualityScore, qualityLabel))
-	if priorityLabel != "" {
-		sb.WriteString(fmt.Sprintf("Priority: %s\n", priorityLabel))
+	// Determine tide alignment
+	tideStatus := ""
+	if pattern.MarketTideAligned {
+		tideStatus = " (Aligned with Market Tide 🌊)"
+	} else {
+		tideStatus = " (Against Tide ⚠️)"
 	}
-	sb.WriteString("\n")
 
-	// Trade Setup Section
-	sb.WriteString("📊 Trade Setup:\n")
+	// Header
+	sb.WriteString(fmt.Sprintf("🚀 FVG V3 SIGNAL: %s\n", displaySymbol))
+	sb.WriteString("⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n")
 
-	// Calculate proper entry/SL/target for display
+	// Type with tide
+	sb.WriteString(fmt.Sprintf("%s Type: %s%s\n", tradeEmoji, tradeType, tideStatus))
+	sb.WriteString(fmt.Sprintf("⭐ Score: %.0f/100 (%s)\n\n", qualityScore, qualityLabel))
+
+	// Calculate proper entry/SL/target using CE (midpoint)
 	var entry, stopLoss, target, risk float64
 	if len(pattern.Candles) >= 3 {
 		swingPivot := pattern.Candles[0]
+		// Entry at CE (Consequent Encroachment - midpoint)
+		entry = (pattern.GapHigh + pattern.GapLow) / 2
+
 		if pattern.PatternType.IsBullish() {
-			entry = pattern.GapHigh
 			stopLoss = swingPivot.Low * 0.999
 			risk = entry - stopLoss
 			target = entry + (risk * 2.5)
 		} else {
-			entry = pattern.GapLow
 			stopLoss = swingPivot.High * 1.001
 			risk = stopLoss - entry
 			target = entry - (risk * 2.5)
 		}
 
-		sb.WriteString(fmt.Sprintf("Direction: %s\n", tradeType))
-		sb.WriteString(fmt.Sprintf("Entry: %.2f\n", entry))
-		sb.WriteString(fmt.Sprintf("Stop Loss: %.2f\n", stopLoss))
-		sb.WriteString(fmt.Sprintf("Target (2.5R): %.2f\n", target))
-		sb.WriteString(fmt.Sprintf("Risk: %.2f pts\n", risk))
+		sb.WriteString(fmt.Sprintf("🎯 Entry (CE): %.2f\n", entry))
+		sb.WriteString(fmt.Sprintf("🛑 Stop (1.5x ATR): %.2f\n", stopLoss))
+		sb.WriteString(fmt.Sprintf("🏁 Target (2.5R): %.2f\n", target))
+		sb.WriteString(fmt.Sprintf("📏 Risk: %.2f pts\n", risk))
 	} else {
-		sb.WriteString(fmt.Sprintf("Direction: %s\n", tradeType))
-		sb.WriteString(fmt.Sprintf("Gap High: %.2f\n", pattern.GapHigh))
-		sb.WriteString(fmt.Sprintf("Gap Low: %.2f\n", pattern.GapLow))
-	}
-	sb.WriteString("\n")
-
-	// Institutional Markers Section
-	sb.WriteString("🏛️ Institutional Markers:\n")
-
-	// Market Tide alignment
-	if pattern.MarketTideAligned {
-		sb.WriteString("✅ Nifty Tide Aligned\n")
-	} else {
-		sb.WriteString("⚠️ Against Nifty Tide\n")
+		sb.WriteString(fmt.Sprintf("Gap Zone: %.2f - %.2f\n", pattern.GapLow, pattern.GapHigh))
 	}
 
-	// OB Confluence
-	if pattern.OBOverlapPercent >= 50 {
-		sb.WriteString(fmt.Sprintf("✅ OB Confluence: %.0f%%\n", pattern.OBOverlapPercent))
-	} else if pattern.OBOverlapPercent > 0 {
-		sb.WriteString(fmt.Sprintf("⚠️ Weak OB Confluence: %.0f%%\n", pattern.OBOverlapPercent))
+	sb.WriteString("⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n")
+
+	// Kill Zone info with multiplier
+	if pattern.InKillZone {
+		hour := pattern.DetectedAt.Hour()
+		minute := pattern.DetectedAt.Minute()
+		totalMinutes := hour*60 + minute
+
+		// Opening Range: 9:15-10:30, European Open: 14:00-14:30
+		session := "Afternoon Session"
+		multiplierNote := ""
+		if totalMinutes >= 9*60+15 && totalMinutes <= 10*60+30 {
+			session = "Opening Range"
+			multiplierNote = " (1.2x Multiplier)"
+		} else if totalMinutes >= 14*60 && totalMinutes <= 14*60+30 {
+			session = "European Open"
+			multiplierNote = " (1.2x Multiplier)"
+		} else if totalMinutes < 14*60 {
+			session = "Morning Session"
+		}
+		sb.WriteString(fmt.Sprintf("🕒 Kill Zone: %s%s\n", session, multiplierNote))
 	} else {
-		sb.WriteString("❌ No OB Confluence\n")
+		sb.WriteString("🕒 Outside Kill Zone\n")
 	}
 
 	// Structure break
 	if pattern.BreakType == patterns.BreakTypeMSS {
-		sb.WriteString("✅ Structure: MSS Confirmed\n")
+		sb.WriteString("🔥 Structure: MSS (Holy Grail)\n")
 	} else if pattern.BreakType == patterns.BreakTypeBOS {
 		sb.WriteString("✅ Structure: BOS Confirmed\n")
-	} else {
-		sb.WriteString("❌ No Structure Break\n")
-	}
-
-	// Kill Zone
-	if pattern.InKillZone {
-		// Determine which session
-		hour := pattern.DetectedAt.Hour()
-		session := "Morning Session"
-		if hour >= 14 {
-			session = "Afternoon Session"
-		}
-		sb.WriteString(fmt.Sprintf("✅ Kill Zone: %s\n", session))
-	} else {
-		sb.WriteString("⚠️ Outside Kill Zone\n")
-	}
-
-	// Liquidity Sweep (especially important for bearish)
-	if pattern.HasLiquiditySweep {
-		sb.WriteString(fmt.Sprintf("✅ Liquidity Sweep: %.2f\n", pattern.SweptLevel))
-	} else if pattern.PatternType.IsBearish() {
-		sb.WriteString("⚠️ No Liquidity Sweep\n")
 	}
 
 	// Displacement
 	if pattern.BodyWickRatio >= 0.80 {
-		sb.WriteString(fmt.Sprintf("✅ Strong Displacement: %.0f%%\n", pattern.BodyWickRatio*100))
-	} else if pattern.BodyWickRatio >= 0.70 {
-		sb.WriteString(fmt.Sprintf("⚠️ Moderate Displacement: %.0f%%\n", pattern.BodyWickRatio*100))
+		sb.WriteString(fmt.Sprintf("💪 Displacement: %.0f%% (Marubozu)\n", pattern.BodyWickRatio*100))
+	}
+
+	// Liquidity Sweep
+	if pattern.HasLiquiditySweep {
+		sb.WriteString("💧 Liquidity Swept\n")
 	}
 
 	sb.WriteString("\n")
-
-	// Metadata
-	sb.WriteString(fmt.Sprintf("Symbol: %s | TF: %s\n", displaySymbol, pattern.Timeframe))
-	sb.WriteString(fmt.Sprintf("Time: %s\n", pattern.DetectedAt.Format("15:04:05")))
-	sb.WriteString(fmt.Sprintf("\nID: %s", pattern.ID[:8]))
+	sb.WriteString(fmt.Sprintf("📊 %s | %s | %s\n", displaySymbol, pattern.Timeframe, pattern.DetectedAt.Format("15:04")))
+	sb.WriteString(fmt.Sprintf("🆔 %s", pattern.ID[:8]))
 
 	return sb.String()
 }

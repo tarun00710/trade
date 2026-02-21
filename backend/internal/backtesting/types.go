@@ -214,6 +214,7 @@ func DefaultAPlusQualityWeights() QualityWeights {
 
 // DefaultV3QualityWeights returns the v3 4-Factor ICT/SMC weights
 // This is the refined system with hard gates + 4 scoring factors
+// Optimized: Displacement increased (institutional intent signal)
 func DefaultV3QualityWeights() QualityWeights {
 	return QualityWeights{
 		// Legacy components (not used in v3 scoring, become hard gates)
@@ -226,8 +227,8 @@ func DefaultV3QualityWeights() QualityWeights {
 
 		// v3 4-Factor System (100% total)
 		StructuralTrigger: 0.30, // MSS/BOS break - most important predictor
-		Displacement:      0.25, // Body/Range > 0.8 (Marubozu = commitment)
-		Confluence:        0.25, // FVG overlaps with Order Block
+		Displacement:      0.30, // Body/Range > 0.8 - institutional commitment (INCREASED)
+		Confluence:        0.20, // FVG overlaps with Order Block (DECREASED)
 		MarketTide:        0.20, // Alignment with Nifty 50 trend
 	}
 }

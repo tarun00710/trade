@@ -406,9 +406,18 @@ func GetQualityLabel(score float64) string {
 	}
 }
 
-// CalculateV3QualityScore computes the v3 4-Factor quality score
-// Factors: Structure (30%), Displacement (25%), Confluence (25%), Market Tide (20%)
-// Also calculates legacy component scores for tracking/debugging
+// CalculateV3QualityScore computes the v3 A+ 4-Factor quality score
+//
+// NEW A+ SYSTEM:
+// - Structure (30%): MSS/BOS break - single most important predictor
+// - Displacement (25%): Body/Range > 0.8 (Marubozu = full commitment)
+// - Confluence (25%): FVG + Order Block overlap - filters random gaps
+// - Market Tide (20%): Nifty alignment - swimming with the tide
+//
+// HARD GATES (Pass/Fail - not scored):
+// - Kill Zone: Must be in optimal trading hours (9:15-11:30 or 14:00-15:30 IST)
+// - Freshness: Must not be >50% mitigated
+// - Structure: Must have MSS or BOS break
 func (qs *QualityScorer) CalculateV3QualityScore(
 	pattern patterns.DetectedPattern,
 	candles []market.Candle,
@@ -419,7 +428,6 @@ func (qs *QualityScorer) CalculateV3QualityScore(
 	}
 
 	// Calculate legacy component scores for tracking (even if not used in v3 total)
-	// These help debug and understand trade quality breakdown
 	if len(candles) > 0 {
 		result.GapATRScore, result.GapATRRatio = qs.calculateGapATRScore(pattern, candles)
 		result.VolumeScore, result.VolumeRatio = qs.calculateVolumeScore(pattern, candles)
@@ -427,16 +435,34 @@ func (qs *QualityScorer) CalculateV3QualityScore(
 	}
 	result.TimeOfDayScore, result.IsOptimalTime = qs.calculateTimeOfDayScore(pattern)
 
-	// Gate 1: Kill Zone check
+	// ========== HARD GATE 1: Kill Zone ==========
+	// If not in kill zone, don't even score it - reject immediately
 	isKillZone := result.IsOptimalTime
 	if !isKillZone && pattern.InKillZone {
-		isKillZone = pattern.InKillZone // Use pattern's pre-calculated value
+		isKillZone = pattern.InKillZone
+	}
+	if !isKillZone {
+		result.TotalScore = 0
+		result.IsOptimalTime = false
+		return result
+	}
+	result.IsOptimalTime = true
+
+	// ========== GATE 2: Freshness (Soft + Hard) ==========
+	// >50% mitigated = HARD reject (too stale)
+	// 25-50% mitigated = SOFT penalty (reduced quality)
+	// <25% mitigated = optimal (no penalty)
+	result.MitigationPercent = pattern.MitigationPercent
+	freshnessPenalty := 0.0
+	if pattern.MitigationPercent > 50 {
+		result.TotalScore = 0
+		return result
+	} else if pattern.MitigationPercent > 25 {
+		freshnessPenalty = 20 // Will be applied after scoring
 	}
 
-	// Gate 2: Freshness tracking
-	result.MitigationPercent = pattern.MitigationPercent
-
-	// Gate 3: Structural Break - must have MSS or BOS
+	// ========== HARD GATE 3: Structural Break ==========
+	// Must have MSS or BOS - this is non-negotiable
 	if !pattern.BreakType.IsValid() {
 		result.HasStructuralBreak = false
 		result.TotalScore = 0
@@ -444,43 +470,84 @@ func (qs *QualityScorer) CalculateV3QualityScore(
 	}
 	result.HasStructuralBreak = true
 
-	// Calculate the 4 v3 scoring factors
+	// ========== HARD GATE 4: Market Tide for Bearish FVGs ==========
+	// Auto-reject Bearish FVGs when Nifty is bullish (swimming against tide)
+	// Bearish setups need bearish or neutral tide to succeed
+	if !pattern.PatternType.IsBullish() && len(indexCandles) >= 20 {
+		analyzer := indicators.NewMarketTideAnalyzer()
+		tideResult := analyzer.AnalyzeTide(indexCandles)
+		if tideResult.Tide == indicators.TideBullish {
+			// Reject bearish FVG in bullish market
+			result.TotalScore = 0
+			result.MarketTideValue = int(tideResult.Tide)
+			result.IsTideAligned = false
+			return result
+		}
+	}
+
+	// ========== GATE 5: Gap-to-Body Ratio (Soft + Hard) ==========
+	// Optimal: 20-60% of middle candle's range
+	// Acceptable: 10-80% (soft penalty)
+	// Extreme: <10% or >80% (hard reject)
+	gapRatioPenalty := 0.0
+	if len(pattern.Candles) >= 3 {
+		middleRange := pattern.Candles[1].High - pattern.Candles[1].Low
+		if middleRange > 0 {
+			gapToBodyRatio := pattern.GapSize / middleRange
+			if gapToBodyRatio > 0.90 || gapToBodyRatio < 0.05 {
+				// Extreme - reject
+				result.TotalScore = 0
+				return result
+			} else if gapToBodyRatio > 0.60 || gapToBodyRatio < 0.20 {
+				// Outside optimal but acceptable - soft penalty
+				gapRatioPenalty = 15
+			}
+			// 20-60% is optimal - no penalty
+		}
+	}
+
+	// ========== 4-FACTOR SCORING (100% total) ==========
+	// Optimized weights based on backtest data:
+	// - Displacement (body size) is a stronger signal than OB confluence
+	// - Big candles = institutional intent, more predictive than OB overlap
+
 	// 1. Structural Trigger (30%) - MSS = 100, BOS = 80
+	// A break of a 5-bar swing is the single most important predictor
 	result.StructuralScore, _ = qs.calculateStructuralScore(pattern)
 
-	// 2. Displacement (25%) - Body/Range > 0.8 = 100
+	// 2. Displacement (30%) - Body/Range > 0.8 = 100 (INCREASED from 25%)
+	// Full-bodied candles (Marubozu) prove institutional commitment
 	result.DisplacementScore, result.BodyWickRatio = qs.calculateDisplacementScore(pattern)
 
-	// 3. Confluence (25%) - FVG + Order Block overlap
+	// 3. Confluence (20%) - FVG + Order Block overlap (DECREASED from 25%)
+	// Still important but less predictive than displacement
 	result.ConfluenceScore, result.OBOverlapPercent = qs.calculateConfluenceScore(pattern, candles)
 
 	// 4. Market Tide (20%) - Alignment with Nifty 50
+	// In India, the Index is the tide - swimming with it is non-negotiable
 	result.MarketTideScore, result.MarketTideValue, result.IsTideAligned = qs.calculateMarketTideScore(pattern, indexCandles)
 
-	// Calculate weighted total (4-factor system)
+	// Calculate weighted total (pure 4-factor system)
+	// Structure: 30%, Displacement: 30%, Confluence: 20%, Tide: 20%
 	result.TotalScore = (result.StructuralScore * 0.30) +
-		(result.DisplacementScore * 0.25) +
-		(result.ConfluenceScore * 0.25) +
+		(result.DisplacementScore * 0.30) +
+		(result.ConfluenceScore * 0.20) +
 		(result.MarketTideScore * 0.20)
 
-	// SOFT PENALTIES (Subtractive, not Multiplicative)
-	// Small nudges that don't crush high-quality setups
-	if !isKillZone {
-		result.TotalScore -= 10 // Small nudge down for off-hours
-	}
-	if pattern.MitigationPercent > 25 {
-		result.TotalScore -= 15 // Only penalize if >25% mitigated
-	}
+	// ========== TIME-OF-DAY MULTIPLIERS (within Kill Zone) ==========
+	// Opening Range (9:15-10:30): 1.2x - highest institutional activity
+	// European Open (14:00-14:30): 1.2x - overlap with London session
+	timeMultiplier := qs.calculateTimeMultiplier(pattern)
+	result.TotalScore *= timeMultiplier
 
-	// Liquidity Sweep bonus/penalty (fixed points)
-	if pattern.PatternType.IsBearish() {
-		if pattern.HasLiquiditySweep {
-			result.TotalScore += 10
-		} else {
-			result.TotalScore -= 8
-		}
-	} else if pattern.HasLiquiditySweep {
-		result.TotalScore += 8
+	// ========== SOFT PENALTIES (Subtractive) ==========
+	// These reduce score but don't reject - creates 50-75% bucket trades
+	result.TotalScore -= freshnessPenalty  // 25-50% mitigated = -20
+	result.TotalScore -= gapRatioPenalty   // Outside optimal range = -15
+
+	// Liquidity Sweep is a BONUS only (not a penalty)
+	if pattern.HasLiquiditySweep {
+		result.TotalScore += 5
 	}
 
 	// Cap total score at 100, floor at 0
@@ -492,7 +559,6 @@ func (qs *QualityScorer) CalculateV3QualityScore(
 	}
 
 	result.IsAPlusFVG = pattern.IsAPlusFVG
-	result.IsOptimalTime = isKillZone
 
 	return result
 }
@@ -607,6 +673,39 @@ func (qs *QualityScorer) calculateMarketTideScore(
 	score, aligned = analyzer.CheckAlignment(pattern.PatternType.IsBullish(), tideResult)
 
 	return score, tideValue, aligned
+}
+
+// calculateTimeMultiplier returns a score multiplier based on time of day
+// Opening Range (9:15-10:30): 1.2x - highest institutional activity
+// European Open (14:00-14:30): 1.2x - overlap with London session
+// Rest of Kill Zone: 1.0x - standard
+func (qs *QualityScorer) calculateTimeMultiplier(pattern patterns.DetectedPattern) float64 {
+	loc, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		return 1.0
+	}
+
+	patternTime := pattern.DetectedAt.In(loc)
+	hour := patternTime.Hour()
+	minute := patternTime.Minute()
+	totalMinutes := hour*60 + minute
+
+	// Opening Range: 9:15 - 10:30 IST (highest institutional activity)
+	openingRangeStart := 9*60 + 15  // 9:15
+	openingRangeEnd := 10*60 + 30   // 10:30
+
+	// European Open overlap: 14:00 - 14:30 IST (London session starts)
+	europeanOpenStart := 14 * 60    // 14:00
+	europeanOpenEnd := 14*60 + 30   // 14:30
+
+	// Apply 1.2x multiplier for premium windows
+	if (totalMinutes >= openingRangeStart && totalMinutes <= openingRangeEnd) ||
+		(totalMinutes >= europeanOpenStart && totalMinutes <= europeanOpenEnd) {
+		return 1.2
+	}
+
+	// Standard multiplier for rest of Kill Zone
+	return 1.0
 }
 
 // Note: abs function is defined in backtest.go

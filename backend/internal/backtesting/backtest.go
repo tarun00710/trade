@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
+	"github.com/tarun/trading-alert-backend/internal/indicators"
 	"github.com/tarun/trading-alert-backend/internal/market"
 	"github.com/tarun/trading-alert-backend/internal/patterns"
 	"github.com/tarun/trading-alert-backend/internal/storage"
@@ -111,6 +112,20 @@ func (be *BacktestEngine) backtestSymbolTimeframe(
 		return nil, fmt.Errorf("failed to fetch candles: %w", err)
 	}
 
+	// Fetch Nifty 50 candles for Market Tide analysis (HTF trend check)
+	// This is used to reject bearish FVGs in bullish market conditions
+	var niftyCandles []market.Candle
+	if symbol != "^NSEI" {
+		niftyCandles, err = be.provider.GetHistoricalCandles(ctx, "^NSEI", timeframe, fetchStart, config.EndDate)
+		if err != nil {
+			be.log.Warnf("Failed to fetch Nifty candles for Market Tide: %v", err)
+			// Continue without Nifty data - Market Tide check will be skipped
+		}
+	} else {
+		// If we're already trading Nifty, use same candles for tide
+		niftyCandles = candles
+	}
+
 	be.log.Infof("Fetched %d candles for %s %s (from %s to %s)",
 		len(candles), symbol, timeframe,
 		fetchStart.Format("2006-01-02 15:04"),
@@ -148,11 +163,22 @@ func (be *BacktestEngine) backtestSymbolTimeframe(
 		}
 
 		// Calculate quality score using candles up to pattern formation (v3 4-Factor)
+		// Pass Nifty candles for Market Tide analysis (HTF trend check)
 		scoreCandles := candles[:patternIdx+1]
-		scoreResult := be.scorer.CalculateV3QualityScore(pattern, scoreCandles, nil)
+		var indexCandles []market.Candle
+		if len(niftyCandles) > patternIdx {
+			indexCandles = niftyCandles[:patternIdx+1]
+		}
+		scoreResult := be.scorer.CalculateV3QualityScore(pattern, scoreCandles, indexCandles)
 
-		// Create simulated trade
-		trade := be.createTrade(pattern, config, scoreResult)
+		// Skip patterns that failed hard gates (score = 0)
+		// These are rejected by: Kill Zone, Mitigation, Structure, Market Tide, Gap-to-Body
+		if scoreResult.TotalScore == 0 {
+			continue
+		}
+
+		// Create simulated trade with ATR-based stop loss
+		trade := be.createTrade(pattern, config, scoreResult, scoreCandles)
 
 		// Simulate the trade outcome using subsequent candles
 		subsequentCandles := candles[patternIdx+1:]
@@ -165,16 +191,22 @@ func (be *BacktestEngine) backtestSymbolTimeframe(
 }
 
 // createTrade creates a SimulatedTrade from a pattern using ICT R-Multiple method
-// Entry: FVG edge (where price retraces)
-// Stop Loss: Swing pivot (low/high of candle0 - the candle before displacement)
+// Entry: FVG midpoint (Consequent Encroachment)
+// Stop Loss: Volatility-adjusted using 1.5 × ATR (prevents stop hunts)
 // R-Multiple = (Exit - Entry) / Risk, where Risk = |Entry - SL|
 func (be *BacktestEngine) createTrade(
 	pattern patterns.DetectedPattern,
 	config BacktestConfig,
 	score ScoreResult,
+	candles []market.Candle,
 ) SimulatedTrade {
 	var entry, stopLoss, target float64
 	var direction TradeDirection
+
+	// Calculate ATR for volatility-adjusted stop loss
+	// Use 1.5 × ATR to prevent "stop hunts" in Indian markets
+	atr := indicators.CalculateATR(candles, config.ATRPeriod)
+	atrMultiplier := 1.5
 
 	// Get swing pivot from pattern candles (candle0 is the swing reference)
 	var swingPivotLow, swingPivotHigh float64
@@ -196,11 +228,19 @@ func (be *BacktestEngine) createTrade(
 		direction = DirectionLong
 
 		// Entry at FVG midpoint (CE) - wait for deeper retrace into gap
-		// This filters out weak touches and requires commitment
 		entry = gapMidpoint
 
-		// Stop Loss at swing pivot low (candle0.Low) with small buffer
-		stopLoss = swingPivotLow * (1 - config.StopLossBuffer)
+		// Stop Loss: Use the WIDER of swing pivot or ATR-based
+		// This prevents stop hunts while respecting structure
+		swingBasedSL := swingPivotLow * (1 - config.StopLossBuffer)
+		atrBasedSL := entry - (atr * atrMultiplier)
+
+		// Use the lower (wider) stop loss
+		if atrBasedSL < swingBasedSL {
+			stopLoss = atrBasedSL
+		} else {
+			stopLoss = swingBasedSL
+		}
 
 		// Risk = Entry - Stop Loss
 		risk := entry - stopLoss
@@ -211,11 +251,19 @@ func (be *BacktestEngine) createTrade(
 		// Bearish FVG: Short trade
 		direction = DirectionShort
 
-		// Entry at FVG midpoint (CE) - wait for deeper retrace into gap
+		// Entry at FVG midpoint (CE)
 		entry = gapMidpoint
 
-		// Stop Loss at swing pivot high (candle0.High) with small buffer
-		stopLoss = swingPivotHigh * (1 + config.StopLossBuffer)
+		// Stop Loss: Use the WIDER of swing pivot or ATR-based
+		swingBasedSL := swingPivotHigh * (1 + config.StopLossBuffer)
+		atrBasedSL := entry + (atr * atrMultiplier)
+
+		// Use the higher (wider) stop loss
+		if atrBasedSL > swingBasedSL {
+			stopLoss = atrBasedSL
+		} else {
+			stopLoss = swingBasedSL
+		}
 
 		// Risk = Stop Loss - Entry
 		risk := stopLoss - entry
@@ -256,6 +304,7 @@ func (be *BacktestEngine) createTrade(
 
 // simulateTradeOutcome simulates what would happen to the trade
 // Uses OHLC structure to determine order of price movements within candles
+// Includes: Time-based exit at 15:15 IST, Trailing stop at 1.5R
 func (be *BacktestEngine) simulateTradeOutcome(
 	trade *SimulatedTrade,
 	candles []market.Candle,
@@ -266,11 +315,30 @@ func (be *BacktestEngine) simulateTradeOutcome(
 		return
 	}
 
+	// Load IST timezone for time-based exit
+	istLoc, _ := time.LoadLocation("Asia/Kolkata")
+
 	entryTriggered := false
 	candlesToEntry := 0
 	actualEntryPrice := trade.EntryPrice // May be adjusted for gaps
+	trailingStopActive := false
+	currentSL := trade.StopLoss
 
 	for i, candle := range candles {
+		// ========== TIME-BASED EXIT: 15:15 IST ==========
+		// Close all positions before market close to avoid overnight gaps
+		candleTime := candle.Timestamp.In(istLoc)
+		if candleTime.Hour() == 15 && candleTime.Minute() >= 15 {
+			if entryTriggered {
+				// Exit at current candle's close
+				be.markTimeExit(trade, candle, i-candlesToEntry+1)
+				return
+			} else {
+				// Never entered, expired
+				trade.Status = StatusExpired
+				return
+			}
+		}
 		// Check if we exceed max wait time for entry
 		if !entryTriggered && i >= config.MaxCandlesToWait {
 			trade.Status = StatusExpired
@@ -356,12 +424,12 @@ func (be *BacktestEngine) simulateTradeOutcome(
 			// Check if FVG was invalidated before entry (only if entry NOT triggered)
 			if !entryTriggered {
 				if trade.Direction == DirectionLong {
-					if candle.Low < trade.StopLoss {
+					if candle.Low < currentSL {
 						trade.Status = StatusCancelled
 						return
 					}
 				} else {
-					if candle.High > trade.StopLoss {
+					if candle.High > currentSL {
 						trade.Status = StatusCancelled
 						return
 					}
@@ -374,24 +442,25 @@ func (be *BacktestEngine) simulateTradeOutcome(
 			candlesSinceEntry := i - candlesToEntry + 1
 
 			if trade.Direction == DirectionLong {
-				slHit := candle.Low <= trade.StopLoss
+				// ========== TRAILING STOP at 1.5R ==========
+				// If price reaches 1.5R profit, move SL to Break Even + 0.2R
+				currentProfit := candle.High - trade.EntryPrice
+				profitInR := currentProfit / trade.RiskAmount
+				if !trailingStopActive && profitInR >= 1.5 {
+					trailingStopActive = true
+					// Move SL to BE + 0.2R (covers slippage/fees)
+					currentSL = trade.EntryPrice + (trade.RiskAmount * 0.2)
+				}
+
+				slHit := candle.Low <= currentSL
 				tpHit := candle.High >= trade.Target
 
 				// Same-candle SL/TP resolution using OHLC structure
 				if slHit && tpHit {
-					// Both hit in same candle - use candle structure to determine order
-					// Heuristic: Use Open-to-Close direction as guide
-					// Bullish candle (Close > Open): Price likely went DOWN first, then UP
-					// Bearish candle (Close < Open): Price likely went UP first, then DOWN
 					isBullishCandle := candle.Close > candle.Open
-
 					if isBullishCandle {
-						// Bullish candle: Assume price dipped to Low first, then rallied to High
-						// So SL was hit first if Low <= SL
-						be.markLoss(trade, candle, candlesSinceEntry)
+						be.markLossWithSL(trade, candle, candlesSinceEntry, currentSL, trailingStopActive)
 					} else {
-						// Bearish candle: Assume price rallied to High first, then dropped to Low
-						// So TP was hit first if High >= Target
 						be.markWin(trade, candle, candlesSinceEntry)
 					}
 					return
@@ -399,7 +468,7 @@ func (be *BacktestEngine) simulateTradeOutcome(
 
 				// Only SL hit
 				if slHit {
-					be.markLoss(trade, candle, candlesSinceEntry)
+					be.markLossWithSL(trade, candle, candlesSinceEntry, currentSL, trailingStopActive)
 					return
 				}
 				// Only TP hit
@@ -409,20 +478,24 @@ func (be *BacktestEngine) simulateTradeOutcome(
 				}
 			} else {
 				// Short trade
-				slHit := candle.High >= trade.StopLoss
+				// ========== TRAILING STOP at 1.5R ==========
+				currentProfit := trade.EntryPrice - candle.Low
+				profitInR := currentProfit / trade.RiskAmount
+				if !trailingStopActive && profitInR >= 1.5 {
+					trailingStopActive = true
+					// Move SL to BE - 0.2R (covers slippage/fees)
+					currentSL = trade.EntryPrice - (trade.RiskAmount * 0.2)
+				}
+
+				slHit := candle.High >= currentSL
 				tpHit := candle.Low <= trade.Target
 
 				// Same-candle SL/TP resolution
 				if slHit && tpHit {
 					isBearishCandle := candle.Close < candle.Open
-
 					if isBearishCandle {
-						// Bearish candle: Price rallied to High first, then dropped to Low
-						// So SL was hit first if High >= SL
-						be.markLossShort(trade, candle, candlesSinceEntry)
+						be.markLossShortWithSL(trade, candle, candlesSinceEntry, currentSL, trailingStopActive)
 					} else {
-						// Bullish candle: Price dropped to Low first, then rallied to High
-						// So TP was hit first if Low <= Target
 						be.markWinShort(trade, candle, candlesSinceEntry)
 					}
 					return
@@ -430,7 +503,7 @@ func (be *BacktestEngine) simulateTradeOutcome(
 
 				// Only SL hit
 				if slHit {
-					be.markLossShort(trade, candle, candlesSinceEntry)
+					be.markLossShortWithSL(trade, candle, candlesSinceEntry, currentSL, trailingStopActive)
 					return
 				}
 				// Only TP hit
@@ -504,6 +577,69 @@ func (be *BacktestEngine) markLossShort(trade *SimulatedTrade, candle market.Can
 	if trade.RiskAmount > 0 {
 		rMult = (trade.EntryPrice - exitPrice) / trade.RiskAmount
 	}
+	trade.RMultiple = &rMult
+	exitTime := candle.Timestamp
+	trade.ExitAt = &exitTime
+	trade.CandlesToExit = &candlesSinceEntry
+}
+
+// markLossWithSL marks a long trade as loss/win at trailing stop level
+func (be *BacktestEngine) markLossWithSL(trade *SimulatedTrade, candle market.Candle, candlesSinceEntry int, slPrice float64, isTrailing bool) {
+	exitPrice := slPrice
+	trade.ActualExitPrice = &exitPrice
+	rMult := (exitPrice - trade.EntryPrice) / trade.RiskAmount
+
+	// If trailing stop was active and SL is above entry, it's actually a win
+	if isTrailing && rMult > 0 {
+		trade.Status = StatusWin
+	} else {
+		trade.Status = StatusLoss
+	}
+
+	trade.RMultiple = &rMult
+	exitTime := candle.Timestamp
+	trade.ExitAt = &exitTime
+	trade.CandlesToExit = &candlesSinceEntry
+}
+
+// markLossShortWithSL marks a short trade as loss/win at trailing stop level
+func (be *BacktestEngine) markLossShortWithSL(trade *SimulatedTrade, candle market.Candle, candlesSinceEntry int, slPrice float64, isTrailing bool) {
+	exitPrice := slPrice
+	trade.ActualExitPrice = &exitPrice
+	rMult := (trade.EntryPrice - exitPrice) / trade.RiskAmount
+
+	// If trailing stop was active and SL is below entry, it's actually a win
+	if isTrailing && rMult > 0 {
+		trade.Status = StatusWin
+	} else {
+		trade.Status = StatusLoss
+	}
+
+	trade.RMultiple = &rMult
+	exitTime := candle.Timestamp
+	trade.ExitAt = &exitTime
+	trade.CandlesToExit = &candlesSinceEntry
+}
+
+// markTimeExit marks a trade as exited at end of day (15:15 IST)
+func (be *BacktestEngine) markTimeExit(trade *SimulatedTrade, candle market.Candle, candlesSinceEntry int) {
+	exitPrice := candle.Close
+	trade.ActualExitPrice = &exitPrice
+
+	var rMult float64
+	if trade.Direction == DirectionLong {
+		rMult = (exitPrice - trade.EntryPrice) / trade.RiskAmount
+	} else {
+		rMult = (trade.EntryPrice - exitPrice) / trade.RiskAmount
+	}
+
+	// Determine win/loss based on R-multiple
+	if rMult > 0 {
+		trade.Status = StatusWin
+	} else {
+		trade.Status = StatusLoss
+	}
+
 	trade.RMultiple = &rMult
 	exitTime := candle.Timestamp
 	trade.ExitAt = &exitTime
@@ -733,7 +869,8 @@ func (be *BacktestEngine) GetTradeRecommendation(pattern patterns.DetectedPatter
 	// Calculate quality score (without historical candles, use defaults)
 	score := ScoreResult{TotalScore: 50} // Default score without candles
 
-	trade := be.createTrade(pattern, config, score)
+	// Pass empty candles - createTrade will use swing-based SL as fallback
+	trade := be.createTrade(pattern, config, score, nil)
 	return &trade
 }
 
