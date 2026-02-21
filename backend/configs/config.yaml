@@ -1,0 +1,122 @@
+# Trading Alert System Configuration
+
+# Server configuration
+server:
+  port: "8080"
+  host: "localhost"
+  mode: "debug"  # debug or release
+
+# Market data provider configuration
+market:
+  provider: "yahoo"  # yahoo or kite
+
+  # Yahoo Finance settings (free, delayed data)
+  yahoo:
+    base_url: "https://query2.finance.yahoo.com"
+    timeout: 15
+
+  # Zerodha Kite Connect settings (paid, real-time) - for future use
+  kite:
+    api_key: ""
+    api_secret: ""
+    access_token: ""
+    base_url: "https://api.kite.trade"
+
+# Symbols to track (NSE stocks and indices)
+watchlist:
+  symbols:
+    - "^NSEI"         # NIFTY 50 Index
+    - "^NSEBANK"      # BANK NIFTY Index
+    - "RELIANCE.NS"   # Reliance Industries
+    - "TCS.NS"        # Tata Consultancy Services
+    - "INFY.NS"       # Infosys
+    - "HDFCBANK.NS"   # HDFC Bank
+
+  # Timeframes to monitor
+  timeframes:
+    - "3m"   # 3 minutes (aggregated from 1m)
+    - "5m"   # 5 minutes
+    - "15m"  # 15 minutes
+    - "1h"   # 1 hour
+    - "1D"   # 1 day
+
+# Pattern detection settings
+patterns:
+  enable_fvg: true
+  enable_ifvg: true
+  min_gap_percentage: 0.1  # Minimum gap size as % of price for stocks
+  index_min_gap_percentage: 0.05  # Lower threshold for indices (smaller moves)
+
+  # A+ FVG Settings (ICT/SMC Quality Filters) - v2
+  enable_a_plus_fvg: true           # Enable A+ quality filters
+  atr_multiplier: 1.5               # Volatility gate: body >= ATR × this
+  swing_lookback_bars: 5            # Bars on each side for swing detection
+  require_structural_break: true    # Must have MSS or BOS to alert
+
+  # v3 4-Factor System (strictest ICT/SMC filters)
+  use_v3_scoring: true              # Enable v3 4-Factor scoring
+  require_kill_zone: false          # Hard gate: must be in kill zone (set true for strictest)
+  require_freshness: false          # Hard gate: must be 0% mitigated (set true for strictest)
+  min_displacement: 0.80            # Minimum body/range ratio (0.8 = 80%)
+
+  # v3 Scoring Weights (total = 100%)
+  # Structure: 30% - MSS/BOS break importance
+  # Displacement: 25% - Body/Range > 0.8
+  # Confluence: 25% - FVG + Order Block overlap
+  # Market Tide: 20% - Nifty 50 alignment
+
+  # Kill Zones (IST) - Optimal trading hours
+  kill_zones:
+    morning:
+      start: "09:15"
+      end: "11:30"
+    afternoon:
+      start: "14:00"
+      end: "15:30"
+
+# Backtesting configuration
+backtesting:
+  default_risk_reward: 2.5  # Default R:R ratio
+  stop_loss_buffer: 0.001   # 0.1% buffer beyond gap edge
+  max_candles_to_wait: 20   # Max candles to wait for entry
+  atr_period: 14            # Period for ATR calculation
+
+# Telegram bot configuration
+telegram:
+  enabled: false
+  bot_token: ""  # Get from @BotFather
+  chat_id: 0     # Your Telegram chat ID (get from @userinfobot)
+
+# Database configuration
+database:
+  type: "sqlite"
+  sqlite:
+    path: "./data/trading_alerts.db"
+
+  # PostgreSQL config for future scaling
+  postgres:
+    host: "localhost"
+    port: 5432
+    database: "trading_alerts"
+    user: ""
+    password: ""
+    ssl_mode: "disable"
+
+# Logging configuration
+logging:
+  level: "info"  # debug, info, warn, error
+  format: "text"  # text or json
+  output: "stdout"  # stdout or file path
+
+# Market hours (Indian Stock Market - IST)
+market_hours:
+  timezone: "Asia/Kolkata"
+  open_time: "09:15"
+  close_time: "15:30"
+  skip_weekends: true
+  skip_holidays: true  # Will check for market holidays
+
+# Rate limiting for API calls
+rate_limit:
+  yahoo_requests_per_minute: 60
+  kite_requests_per_second: 3
